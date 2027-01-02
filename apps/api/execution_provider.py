@@ -197,7 +197,10 @@ class LiveRazorpayProvider:
         Paging matters: `/v1/orders` returns a bounded page, and an
         account with more recent orders than one page would otherwise
         hide the one we are looking for and make a live order look like a
-        missing one. We walk a bounded number of pages and stop early.
+        missing one. We walk a bounded number of pages and raise
+        `AmbiguousRemoteOutcome` if the listing is truncated at
+        `_RECONCILE_MAX_PAGES` — an incomplete read is never evidence of
+        absence.
 
         Absence is NOT proof of failure. See `LIST_IS_NOT_READ_YOUR_WRITES`
         below and the quiet period in execution_api.reconcile.
@@ -219,8 +222,11 @@ class LiveRazorpayProvider:
                                  quote_id=quote_id):
                     return item
             if len(items) < _RECONCILE_PAGE_SIZE:
-                break  # last page
-        return None
+                return None  # last page — exhausted
+        raise AmbiguousRemoteOutcome(
+            "Razorpay order lookup was truncated after max pages; "
+            "order state is unclear"
+        )
 
 
 class SimulatedProvider:

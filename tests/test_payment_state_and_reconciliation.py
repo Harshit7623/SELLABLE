@@ -238,3 +238,157 @@ def test_an_unknown_dispatch_state_still_waits(monkeypatch):
     assert exc.dispatched is True, (
         "AmbiguousRemoteOutcome must default to 'possibly dispatched'; a real "
         "connection error is not evidence that nothing was sent")
+
+
+def _fake_rzp_order(order_id: str, proposal_hash: str, amount_paise: int,
+                    execution_id: str) -> dict:
+    return {
+        "id": order_id,
+        "amount": amount_paise,
+        "notes": {"proposal_hash": proposal_hash, "execution_id": execution_id},
+    }
+
+
+def _fake_razorpay_pages(monkeypatch, pages: list[list[dict]]) -> list[str]:
+    from apps.api import razorpay_client as rp
+
+    calls: list[str] = []
+
+    def fake_get(path: str) -> dict:
+        idx = len(calls)
+        calls.append(path)
+        return {"items": pages[idx]}
+
+    monkeypatch.setattr(rp, "_get", fake_get)
+    return calls
+
+
+def test_razorpay_find_order_raises_ambiguous_on_truncated_pagination(monkeypatch):
+    from apps.api import execution as ex
+    from apps.api import execution_provider as provider_mod
+
+    size = provider_mod._RECONCILE_PAGE_SIZE
+    max_pages = provider_mod._RECONCILE_MAX_PAGES
+    pages = [
+        [_fake_rzp_order(f"order_p{p}_{i}", "other", 1000, f"exec_{p}_{i}")
+         for i in range(size)]
+        for p in range(max_pages)
+    ]
+    calls = _fake_razorpay_pages(monkeypatch, pages)
+
+    provider = provider_mod.LiveRazorpayProvider()
+    with pytest.raises(ex.AmbiguousRemoteOutcome):
+        provider.find_order_by_correlation(
+            proposal_hash="p" * 64,
+            amount_paise=149900,
+            execution_id="exec_missing",
+        )
+    assert calls == [
+        f"/v1/orders?count={size}&skip={p * size}" for p in range(max_pages)
+    ]
+
+
+@pytest.mark.parametrize("case", ["empty", "short_first", "short_last"])
+def test_razorpay_find_order_returns_none_when_pagination_exhausted(
+    monkeypatch, case
+):
+    from apps.api import execution_provider as provider_mod
+
+    size = provider_mod._RECONCILE_PAGE_SIZE
+    max_pages = provider_mod._RECONCILE_MAX_PAGES
+    if case == "empty":
+        page_sizes = [0]
+    elif case == "short_first":
+        page_sizes = [1]
+    else:
+        page_sizes = [size] * (max_pages - 1) + [size - 1]
+    pages = [
+        [_fake_rzp_order(f"order_p{p}_{i}", "other", 1000, f"exec_{p}_{i}")
+         for i in range(count)]
+        for p, count in enumerate(page_sizes)
+    ]
+    calls = _fake_razorpay_pages(monkeypatch, pages)
+
+    provider = provider_mod.LiveRazorpayProvider()
+    result = provider.find_order_by_correlation(
+        proposal_hash="p" * 64,
+        amount_paise=149900,
+        execution_id="exec_missing",
+    )
+    assert result is None
+    assert calls == [
+        f"/v1/orders?count={size}&skip={p * size}"
+        for p in range(len(page_sizes))
+    ]
+
+
+def test_razorpay_find_order_matches_on_last_allowed_page(monkeypatch):
+    from apps.api import execution_provider as provider_mod
+
+    size = provider_mod._RECONCILE_PAGE_SIZE
+    max_pages = provider_mod._RECONCILE_MAX_PAGES
+    target_hash = "m" * 64
+    target = _fake_rzp_order("order_last_page", target_hash, 149900, "exec_last")
+    pages = [
+        [_fake_rzp_order(f"order_p{p}_{i}", "other", 1000, f"exec_{p}_{i}")
+         for i in range(size)]
+        for p in range(max_pages)
+    ]
+    # Place the match as the last item on a full final allowed page.
+    pages[max_pages - 1][size - 1] = target
+    calls = _fake_razorpay_pages(monkeypatch, pages)
+
+    provider = provider_mod.LiveRazorpayProvider()
+    found = provider.find_order_by_correlation(
+        proposal_hash=target_hash,
+        amount_paise=149900,
+        execution_id="exec_last",
+    )
+    assert found == target
+    assert calls == [
+        f"/v1/orders?count={size}&skip={p * size}" for p in range(max_pages)
+    ]
+
+
+def test_reconcile_keeps_execution_open_when_razorpay_lookup_truncates(monkeypatch):
+    import time as _time
+
+    from fastapi.testclient import TestClient
+
+    from apps.api import execution as ex
+    from apps.api import execution_provider as provider_mod
+
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_test_realish")
+    monkeypatch.setenv("RAZORPAY_KEY_SECRET", "realish_secret")
+
+    size = provider_mod._RECONCILE_PAGE_SIZE
+    max_pages = provider_mod._RECONCILE_MAX_PAGES
+    pages = [
+        [_fake_rzp_order(f"order_p{p}_{i}", "other", 1000, f"exec_{p}_{i}")
+         for i in range(size)]
+        for p in range(max_pages)
+    ]
+    calls = _fake_razorpay_pages(monkeypatch, pages)
+
+    from apps.api.main import app
+    client = TestClient(app)
+
+    stale = int(_time.time()) - provider_mod.ABSENCE_QUIET_PERIOD_SECONDS - 30
+    row, _ = ex.open_execution(
+        mission_id="MSN-TRUNC-1", proposal_hash="t" * 64, approve_seq=910003,
+        quote_id="q-trunc-1", amount_paise=149900, currency="INR",
+        idempotency_key="idem-trunc-1", provider=provider_mod.LIVE_TEST,
+        now_ts=stale)
+    eid = row["execution_id"]
+    ex.transition(eid, ex.EXECUTION_PENDING, now_ts=stale)
+    ex.transition(eid, ex.REMOTE_ATTEMPTED, now_ts=stale)
+    ex.transition(eid, ex.RECONCILIATION_REQUIRED, now_ts=stale,
+                  last_error="response lost")
+
+    r = client.post(f"/executions/{eid}/reconcile",
+                    headers={"X-API-Key": "test_app_api_key"})
+
+    assert r.status_code == 503, r.text
+    assert r.json()["detail"]["error"]["error_code"] == "RECONCILE_UNAVAILABLE"
+    assert ex.get(eid)["state"] == ex.RECONCILIATION_REQUIRED
+    assert len(calls) == max_pages
